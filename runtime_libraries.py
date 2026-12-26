@@ -135,9 +135,13 @@ def configure_ffmpeg_dlls():
         if not item:
             continue
         directory = Path(item)
-        if not directory.is_dir() or not any(directory.glob("avcodec-*.dll")):
+        try:
+            if not directory.is_dir() or not any(directory.glob("avcodec-*.dll")):
+                continue
+        except OSError:
             continue
         # Python 3.8+ does not use PATH alone for extension dependency lookup.
         # Keep the handle alive for the lifetime of the process.
         _dll_handles.append(os.add_dll_directory(str(directory.resolve())))
         break
+

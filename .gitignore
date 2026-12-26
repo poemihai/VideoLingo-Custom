@@ -180,3 +180,16 @@ videolingo_*.log
 /fonts/.*.part
 # The variable fonts put in fonts/ by hand to build them from without a network
 /fonts/NotoSans*wght*.ttf
+
+# Custom ignores for public fork
+.venv/
+output/
+history/
+_model_cache/
+Finished_Dubs/
+config.yaml
+*.mp4
+*.mp3
+*.wav
+*.bak
+test_kokoro*.wav

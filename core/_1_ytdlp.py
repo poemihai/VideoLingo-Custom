@@ -4,7 +4,6 @@ import json
 import re
 import subprocess
 from core.utils import *
-from rich.markup import escape
 
 OUTPUT_DIR = "output"
 INPUT_MANIFEST = "input_manifest.json"
@@ -26,7 +25,7 @@ def update_ytdlp():
             del sys.modules['yt_dlp']
         rprint("[green]yt-dlp updated[/green]")
     except subprocess.CalledProcessError as e:
-        rprint(f"[yellow]Warning: Failed to update yt-dlp: {escape(str(e))}[/yellow]")
+        rprint("[yellow]Warning: Failed to update yt-dlp: {e}[/yellow]")
     from yt_dlp import YoutubeDL
     return YoutubeDL
 
@@ -38,12 +37,16 @@ def needs_cookies(error):
 def download_video_ytdlp(url, save_path='output', resolution='1080'):
     os.makedirs(save_path, exist_ok=True)
     ydl_opts = {
-        'format': 'bestvideo+bestaudio/best' if resolution == 'best' else f'bestvideo[height<={resolution}]+bestaudio/best[height<={resolution}]',
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best' if resolution == 'best' else f'bestvideo[height<={resolution}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={resolution}]+bestaudio/best[height<={resolution}]',
         'outtmpl': f'{save_path}/%(title)s.%(ext)s',
         'noplaylist': True,
         'writethumbnail': True,
         'merge_output_format': 'mp4',
         'postprocessors': [{'key': 'FFmpegThumbnailsConvertor', 'format': 'jpg'}],
+        'postprocessor_args': {'merger': ['-threads', '0']},
+        'concurrent_fragment_downloads': 16,
+        'http_chunk_size': 10485760,
+        'remote_components': ['ejs:github'],
     }
 
     # None/missing inherits yt-dlp's system/environment proxy discovery.

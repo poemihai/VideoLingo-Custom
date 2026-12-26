@@ -124,38 +124,47 @@ def get_audio_duration(audio_file: str) -> float:
     return duration
 
 def split_audio(audio_file: str, target_len: float = 30*60, win: float = 60) -> List[Tuple[float, float]]:
-    ## 在 [target_len-win, target_len+win] 区间内用 pydub 检测静默，切分音频
+    import io
     rprint(f"[blue]🎙️ Starting audio segmentation {audio_file} {target_len} {win}[/blue]")
-    audio = AudioSegment.from_file(audio_file)
     duration = float(mediainfo(audio_file)["duration"])
     if duration <= target_len + win:
         return [(0, duration)]
     segments, pos = [], 0.0
-    safe_margin = 0.5  # 静默点前后安全边界，单位秒
+    safe_margin = 0.5
 
     while pos < duration:
         if duration - pos <= target_len:
             segments.append((pos, duration)); break
 
         threshold = pos + target_len
-        ws, we = int((threshold - win) * 1000), int((threshold + win) * 1000)
-        
-        # 获取完整的静默区域
-        silence_regions = detect_silence(audio[ws:we], min_silence_len=int(safe_margin*1000), silence_thresh=-30)
-        silence_regions = [(s/1000 + (threshold - win), e/1000 + (threshold - win)) for s, e in silence_regions]
-        # 筛选长度足够（至少1秒）且位置适合的静默区域
+        win_start = max(0.0, threshold - win)
+        win_dur = min(duration - win_start, 2 * win)
+
+        cmd = [
+            'ffmpeg', '-v', 'error',
+            '-ss', str(win_start),
+            '-t', str(win_dur),
+            '-i', audio_file,
+            '-ac', '1', '-ar', '16000',
+            '-f', 'wav', 'pipe:1'
+        ]
+        wav_bytes = subprocess.check_output(cmd)
+        window_audio = AudioSegment.from_wav(io.BytesIO(wav_bytes))
+
+        silence_regions = detect_silence(window_audio, min_silence_len=int(safe_margin*1000), silence_thresh=-30)
+        silence_regions = [(s/1000 + win_start, e/1000 + win_start) for s, e in silence_regions]
         valid_regions = [
-            (start, end) for start, end in silence_regions 
+            (start, end) for start, end in silence_regions
             if (end - start) >= (safe_margin * 2) and threshold <= start + safe_margin <= threshold + win
         ]
-        
+
         if valid_regions:
             start, end = valid_regions[0]
-            split_at = start + safe_margin  # 在静默区域起始点后0.5秒处切分
+            split_at = start + safe_margin
         else:
             rprint(f"[yellow]⚠️ No valid silence regions found for {audio_file} at {threshold}s, using threshold[/yellow]")
             split_at = threshold
-            
+
         segments.append((pos, split_at)); pos = split_at
 
     rprint(f"[green]🎙️ Audio split completed {len(segments)} segments[/green]")

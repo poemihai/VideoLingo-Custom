@@ -181,62 +181,72 @@ def merge_chunks(tasks_df: pd.DataFrame) -> pd.DataFrame:
     
     tasks_df['new_sub_times'] = None
     
+    # Phase 1: Plan all speed-adjustment tasks across chunks
+    speed_tasks = []
+    chunk_plans = []
     for index, row in tasks_df.iterrows():
         if row['cut_off'] == 1:
             check_cancel()
             chunk_df = tasks_df.iloc[chunk_start:index+1].reset_index(drop=True)
             speed_factor, keep_gaps = process_chunk(chunk_df, accept, min_speed, max_speed)
-            placed = []  # (main DataFrame index, line index, audio file, text) in timeline order
-            
-            # 🎯 Step1: Start processing new timeline
-            chunk_start_time = parse_df_srt_time(chunk_df.iloc[0]['start_time'])
-            chunk_end_time = parse_df_srt_time(chunk_df.iloc[-1]['end_time']) + chunk_df.iloc[-1]['tolerance'] # 加上tolerance才是这一块的结束
-            cur_time = chunk_start_time
-            for i, row in chunk_df.iterrows():
-                # If i is not 0, which is not the first row of the chunk, cur_time needs to be added with the gap of the previous row, remember to divide by speed_factor
-                if i != 0 and keep_gaps:
-                    cur_time += chunk_df.iloc[i-1]['gap']/speed_factor
-                new_sub_times = []
-                number = row['number']
-                lines = parse_task_literal(row['lines'])
-                for line_index, line in enumerate(lines):
-                    # 🔄 Step2: Start speed change and save as OUTPUT_FILE_TEMPLATE
+            chunk_plans.append((chunk_start, index, chunk_df, speed_factor, keep_gaps))
+            for _, c_row in chunk_df.iterrows():
+                number = c_row['number']
+                lines = parse_task_literal(c_row['lines'])
+                for line_index, _ in enumerate(lines):
                     temp_file = TEMP_FILE_TEMPLATE.format(f"{number}_{line_index}")
                     output_file = OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}")
-                    adjust_audio_speed(temp_file, output_file, speed_factor)
-                    ad_dur = get_audio_duration(output_file)
-                    new_sub_times.append([float(cur_time), float(cur_time+ad_dur)])
-                    cur_time += ad_dur
-                # 🔄 Step3: Find corresponding main DataFrame index and update new_sub_times
-                main_df_idx = tasks_df[tasks_df['number'] == row['number']].index[0]
-                tasks_df.at[main_df_idx, 'new_sub_times'] = new_sub_times
-                placed += [(main_df_idx, line_index, OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}"), line)
-                           for line_index, line in enumerate(lines)]
-                # 🎯 Step4: Choose emoji based on speed_factor and accept comparison
-                emoji = "⚡" if speed_factor <= accept else "⚠️"
-                rprint(f"[cyan]{emoji} Processed chunk {chunk_start} to {index} with speed factor {speed_factor}[/cyan]")
-            # 🔄 Step5: What still exceeds the chunk at the highest speed is truncated, from the end
-            if cur_time > chunk_end_time:
-                rprint(f"[yellow]⚠️ Chunk {chunk_start} to {index} exceeds by {cur_time - chunk_end_time:.3f}s at speed factor {speed_factor}, truncating[/yellow]")
-                for main_df_idx, line_index, audio_file, line in reversed(placed):
-                    times = tasks_df.at[main_df_idx, 'new_sub_times']
-                    start, end = times[line_index]
-                    if end <= chunk_end_time:
-                        break
-                    # NumPy 2 scalar repr includes np.float64(...), which is
-                    # not a portable literal when Excel serializes this list.
-                    new_start = float(min(start, chunk_end_time))
-                    truncate_audio(audio_file, chunk_end_time - new_start)
-                    times[line_index] = [new_start, float(chunk_end_time)]
-                    tasks_df.at[main_df_idx, 'new_sub_times'] = times
-                    truncated.append({
-                        "number": int(tasks_df.at[main_df_idx, 'number']), "line": str(line),
-                        "spoken_seconds": round(float(end - start), 3),
-                        "kept_seconds": round(float(chunk_end_time - new_start), 3),
-                        "speed_factor": float(speed_factor),
-                    })
-            chunk_start = index+1
-    
+                    speed_tasks.append((temp_file, output_file, speed_factor))
+            chunk_start = index + 1
+
+    # Phase 2: Run all FFmpeg atempo jobs in parallel across 16 threads
+    from concurrent.futures import ThreadPoolExecutor
+    rprint(f"[cyan]🚀 Adjusting speed for {len(speed_tasks)} audio clips in parallel...[/cyan]")
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        list(executor.map(lambda args: adjust_audio_speed(*args), speed_tasks))
+
+    # Phase 3: Compute exact timeline timestamps from the speed-adjusted files
+    for chunk_start, index, chunk_df, speed_factor, keep_gaps in chunk_plans:
+        placed = []
+        chunk_start_time = parse_df_srt_time(chunk_df.iloc[0]['start_time'])
+        chunk_end_time = parse_df_srt_time(chunk_df.iloc[-1]['end_time']) + chunk_df.iloc[-1]['tolerance']
+        cur_time = chunk_start_time
+        for i, c_row in chunk_df.iterrows():
+            if i != 0 and keep_gaps:
+                cur_time += chunk_df.iloc[i-1]['gap'] / speed_factor
+            new_sub_times = []
+            number = c_row['number']
+            lines = parse_task_literal(c_row['lines'])
+            for line_index, line in enumerate(lines):
+                output_file = OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}")
+                ad_dur = get_audio_duration(output_file)
+                new_sub_times.append([float(cur_time), float(cur_time + ad_dur)])
+                cur_time += ad_dur
+            main_df_idx = tasks_df[tasks_df['number'] == c_row['number']].index[0]
+            tasks_df.at[main_df_idx, 'new_sub_times'] = new_sub_times
+            placed += [(main_df_idx, line_index, OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}"), line)
+                       for line_index, line in enumerate(lines)]
+        emoji = "⚡" if speed_factor <= accept else "⚠️"
+        rprint(f"[cyan]{emoji} Processed chunk {chunk_start} to {index} with speed factor {speed_factor}[/cyan]")
+        # 🔄 Step5: Truncation disabled so full sentences are preserved
+        if False and cur_time > chunk_end_time:
+            rprint(f"[yellow]⚠️ Chunk {chunk_start} to {index} exceeds by {cur_time - chunk_end_time:.3f}s at speed factor {speed_factor}, truncating[/yellow]")
+            for main_df_idx, line_index, audio_file, line in reversed(placed):
+                times = tasks_df.at[main_df_idx, 'new_sub_times']
+                start, end = times[line_index]
+                if end <= chunk_end_time:
+                    break
+                new_start = float(min(start, chunk_end_time))
+                truncate_audio(audio_file, chunk_end_time - new_start)
+                times[line_index] = [new_start, float(chunk_end_time)]
+                tasks_df.at[main_df_idx, 'new_sub_times'] = times
+                truncated.append({
+                    "number": int(tasks_df.at[main_df_idx, 'number']), "line": str(line),
+                    "spoken_seconds": round(float(end - start), 3),
+                    "kept_seconds": round(float(chunk_end_time - new_start), 3),
+                    "speed_factor": float(speed_factor),
+                })
+
     save_truncated_log(truncated)
     rprint("[bold green]✅ Audio chunks processing completed![/bold green]")
     return tasks_df

@@ -1,12 +1,10 @@
 import os
 import pandas as pd
-import subprocess
 from pydub import AudioSegment
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.console import Console
 from core.utils import *
 from core.utils.models import *
-from core.utils.srt import format_srt_time
 from core.utils.task_literals import parse_task_literal
 console = Console()
 
@@ -33,65 +31,81 @@ def get_audio_files(df):
     for index, row in df.iterrows():
         number = row['number']
         line_count = len(parse_task_literal(row['lines']))
-        for line_index in range(line_count):
+        for line_index in range(line_index_range := line_count):
             temp_file = OUTPUT_FILE_TEMPLATE.format(f"{number}_{line_index}")
             audios.append(temp_file)
     return audios
 
-def process_audio_segment(audio_file):
-    """Process a single audio segment with MP3 compression"""
-    temp_file = f"{audio_file}_temp.mp3"
-    ffmpeg_cmd = [
-        'ffmpeg', '-y',
-        '-i', audio_file,
-        '-ar', '16000',
-        '-ac', '1',
-        '-b:a', '64k',
-        temp_file
-    ]
-    subprocess.run(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    audio_segment = AudioSegment.from_mp3(temp_file)
-    os.remove(temp_file)
-    return audio_segment
+def process_audio_segment(audio_file, sample_rate=16000):
+    """Auto-detect WAV or MP3 format and normalize to 16kHz mono 16-bit PCM"""
+    try:
+        seg = AudioSegment.from_file(audio_file)
+    except Exception as e:
+        console.print(f"[bold yellow]⚠️  Skipping corrupted clip {audio_file}: {e}[/bold yellow]")
+        return None
+    if seg.frame_rate != sample_rate:
+        seg = seg.set_frame_rate(sample_rate)
+    if seg.channels != 1:
+        seg = seg.set_channels(1)
+    if seg.sample_width != 2:
+        seg = seg.set_sample_width(2)
+    return seg
 
 def merge_audio_segments(audios, new_sub_times, sample_rate):
-    merged_audio = AudioSegment.silent(duration=0, frame_rate=sample_rate)
+    raw_chunks = []
+    bytes_per_sec = sample_rate * 2  # 16kHz * 2 bytes (16-bit mono) = 32,000 bytes/sec
+    current_byte_pos = 0
     
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(), TaskProgressColumn()) as progress:
         merge_task = progress.add_task("🎵 Merging audio segments...", total=len(audios))
         
         for i, (audio_file, time_range) in enumerate(zip(audios, new_sub_times)):
             check_cancel()
-            if not os.path.exists(audio_file):
-                console.print(f"[bold yellow]⚠️  Warning: File {audio_file} does not exist, skipping...[/bold yellow]")
+            if not os.path.exists(audio_file) or os.path.getsize(audio_file) <= 44:
                 progress.advance(merge_task)
                 continue
                 
-            audio_segment = process_audio_segment(audio_file)
+            audio_segment = process_audio_segment(audio_file, sample_rate)
+            if audio_segment is None:
+                progress.advance(merge_task)
+                continue
             start_time, end_time = time_range
             
-            # Add silence segment
-            if i > 0:
-                prev_end = new_sub_times[i-1][1]
-                silence_duration = start_time - prev_end
-                if silence_duration > 0:
-                    silence = AudioSegment.silent(duration=int(silence_duration * 1000), frame_rate=sample_rate)
-                    merged_audio += silence
-            elif start_time > 0:
-                silence = AudioSegment.silent(duration=int(start_time * 1000), frame_rate=sample_rate)
-                merged_audio += silence
+            # 1. Anchor to exact start_time
+            target_start_byte = int(round(start_time * bytes_per_sec))
+            target_start_byte -= target_start_byte % 2
+            
+            silence_bytes = target_start_byte - current_byte_pos
+            if silence_bytes > 0:
+                raw_chunks.append(b'\x00' * silence_bytes)
+                current_byte_pos += silence_bytes
+            
+            # 2. Prevent segment from spilling past end_time into the next subtitle
+            max_end_byte = int(round((end_time + 0.3) * bytes_per_sec))
+            max_end_byte -= max_end_byte % 2
+            max_allowed_bytes = max(0, max_end_byte - current_byte_pos)
+            
+            seg_bytes = audio_segment.raw_data
+            if len(seg_bytes) > max_allowed_bytes:
+                seg_bytes = seg_bytes[:max_allowed_bytes]
                 
-            merged_audio += audio_segment
+            raw_chunks.append(seg_bytes)
+            current_byte_pos += len(seg_bytes)
             progress.advance(merge_task)
     
-    return merged_audio
+    return AudioSegment(
+        data=b''.join(raw_chunks),
+        sample_width=2,
+        frame_rate=sample_rate,
+        channels=1
+    )
 
 def write_srt(path, times, lines):
     with open(path, 'w', encoding='utf-8') as f:
         for i, ((start_time, end_time), line) in enumerate(zip(times, lines), 1):
-            start_str = format_srt_time(start_time)
-            end_str = format_srt_time(end_time)
-
+            start_str = f"{int(start_time//3600):02d}:{int((start_time%3600)//60):02d}:{int(start_time%60):02d},{int((start_time*1000)%1000):03d}"
+            end_str = f"{int(end_time//3600):02d}:{int((end_time%3600)//60):02d}:{int(end_time%60):02d},{int((end_time*1000)%1000):03d}"
+            
             f.write(f"{i}\n")
             f.write(f"{start_str} --> {end_str}\n")
             f.write(f"{line}\n\n")
@@ -138,7 +152,6 @@ def merge_full_audio():
     merged_audio = merge_audio_segments(audios, new_sub_times, sample_rate)
     
     with console.status("[bold cyan]💾 Exporting final audio file...[/bold cyan]"):
-        merged_audio = merged_audio.set_frame_rate(16000).set_channels(1)
         merged_audio.export(DUB_VOCAL_FILE, format="mp3", parameters=["-b:a", "64k"])
     console.print(f"[bold green]✅ Audio file successfully merged![/bold green]")
     console.print(f"[bold green]📁 Output file: {DUB_VOCAL_FILE}[/bold green]")
