@@ -193,3 +193,5 @@ config.yaml
 *.wav
 *.bak
 test_kokoro*.wav
+
+*.zip
