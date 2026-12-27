@@ -24,17 +24,20 @@ def extract_audio(audio_data, sr, start_time, end_time, out_file):
     sf.write(out_file, audio_data[start:end], sr)
 
 def extract_refer_audio_main():
-    if find_spec("demucs") is not None:
+    if load_key("tts_method") in ("custom_tts", "edge_tts", "openai_tts"):
+        rprint(Panel("Skipping reference audio extraction for non-cloning TTS", title="Info", border_style="blue"))
+        return
+    if load_key("demucs") and find_spec("demucs") is not None:
         from core.asr_backend.demucs_vl import demucs_audio
         demucs_audio()  # Dubbing normally keeps the original background track.
         reference_audio = _VOCAL_AUDIO_FILE
     else:
         rprint(Panel(
-            "Vocal separation is unavailable; using the original audio for references. "
-            "The dubbed video will not keep the original background sound.",
+            "Vocal separation is disabled or unavailable; using the original audio for references.",
             title="Info", border_style="yellow",
         ))
         reference_audio = _RAW_AUDIO_FILE
+
     if os.path.exists(os.path.join(_AUDIO_REFERS_DIR, '1.wav')):
         rprint(Panel("Reference audio already exists, skipping extraction", title="Info", border_style="blue"))
         return

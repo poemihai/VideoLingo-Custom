@@ -55,7 +55,7 @@ def similar(a, b):
 @check_file_exists(_4_2_TRANSLATION)
 def translate_all():
     console.print("[bold green]Start Translating All...[/bold green]")
-    chunks = split_chunks_by_chars(chunk_size=600, max_i=10)
+    chunks = split_chunks_by_chars(chunk_size=1200, max_i=20)
     with open(_4_1_TERMINOLOGY, 'r', encoding='utf-8') as file:
         theme_prompt = json.load(file).get('theme')
 
@@ -79,18 +79,23 @@ def translate_all():
                 raise
 
     results.sort(key=lambda x: x[0])  # Sort results based on original order
+    results_by_idx = {r[0]: r for r in results}
     
     # 💾 Save results to lists and Excel file
     src_text, trans_text = [], []
     for i, chunk in enumerate(chunks):
         chunk_lines = chunk.split('\n')
         src_text.extend(chunk_lines)
-        
-        # Calculate similarity between current chunk and translation results
         chunk_text = ''.join(chunk_lines).lower()
-        matching_results = [(r, similar(''.join(r[1].split('\n')).lower(), chunk_text)) 
-                          for r in results]
-        best_match = max(matching_results, key=lambda x: x[1])
+
+        # Instant O(1) lookup by chunk index, with fuzzy fallback if needed
+        direct = results_by_idx.get(i)
+        if direct is not None:
+            sim = similar(''.join(direct[1].split('\n')).lower(), chunk_text)
+            best_match = (direct, sim)
+        else:
+            matching_results = [(r, similar(''.join(r[1].split('\n')).lower(), chunk_text)) for r in results]
+            best_match = max(matching_results, key=lambda x: x[1])
         
         # Check similarity and handle exceptions
         if best_match[1] < 0.9:

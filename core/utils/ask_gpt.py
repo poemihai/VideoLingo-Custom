@@ -17,34 +17,51 @@ from core.utils.decorator import except_handler
 
 LOCK = Lock()
 GPT_LOG_FOLDER = 'output/gpt_log'
+_CACHE_INDEX = {}  # {log_title: {(prompt, resp_type): resp}}
 
-def _save_cache(model, prompt, resp_content, resp_type, resp, message=None, log_title="default"):
-    with LOCK:
-        logs = []
-        file = os.path.join(GPT_LOG_FOLDER, f"{log_title}.json")
-        os.makedirs(os.path.dirname(file), exist_ok=True)
-        if os.path.exists(file):
-            with open(file, 'r', encoding='utf-8') as f:
-                logs = json.load(f)
-        logs.append({"model": model, "prompt": prompt, "resp_content": resp_content, "resp_type": resp_type, "resp": resp, "message": message})
-        with open(file, 'w', encoding='utf-8') as f:
-            json.dump(logs, f, ensure_ascii=False, indent=4)
-
-def _load_cache(prompt, resp_type, log_title):
-    with LOCK:
+def _ensure_cache_loaded(log_title):
+    if log_title not in _CACHE_INDEX:
+        index = {}
         file = os.path.join(GPT_LOG_FOLDER, f"{log_title}.json")
         if os.path.exists(file):
             with open(file, 'r', encoding='utf-8') as f:
                 for item in json.load(f):
-                    if item["prompt"] == prompt and item["resp_type"] == resp_type:
-                        return item["resp"]
-        return False
+                    index[(item["prompt"], item["resp_type"])] = item["resp"]
+        _CACHE_INDEX[log_title] = index
+
+def _save_cache(model, prompt, resp_content, resp_type, resp, message=None, log_title="default"):
+    with LOCK:
+        _ensure_cache_loaded(log_title)
+        _CACHE_INDEX[log_title][(prompt, resp_type)] = resp
+        file = os.path.join(GPT_LOG_FOLDER, f"{log_title}.json")
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        entry = json.dumps(
+            {"model": model, "prompt": prompt, "resp_content": resp_content, "resp_type": resp_type, "resp": resp, "message": message},
+            ensure_ascii=False, separators=(',', ':')
+        )
+        # Fast O(1) append-in-place into valid JSON array instead of rewriting 12+ MB every call
+        if not os.path.exists(file) or os.path.getsize(file) < 2:
+            with open(file, 'w', encoding='utf-8') as f:
+                f.write(f"[\n{entry}\n]")
+        else:
+            with open(file, 'rb+') as f:
+                f.seek(-2, os.SEEK_END)
+                while f.tell() > 0 and f.read(1) != b'}':
+                    f.seek(-2, os.SEEK_CUR)
+                f.write(f",\n{entry}\n]".encode('utf-8'))
+                f.truncate()
+
+def _load_cache(prompt, resp_type, log_title):
+    with LOCK:
+        _ensure_cache_loaded(log_title)
+        return _CACHE_INDEX[log_title].get((prompt, resp_type), False)
 
 # ------------
-# api key
+# api key & pooled client
 # ------------
 
 LOCAL_API_KEY = "not-needed"  # the OpenAI client refuses an empty key; local servers ignore it
+_CLIENT_CACHE = {}
 
 def is_local_endpoint(base_url):
     """Ollama, LM Studio, vLLM... on this machine or the private network need no API key."""
@@ -65,6 +82,15 @@ def get_api_key():
         return LOCAL_API_KEY
     raise ValueError("API key is not set")
 
+def _get_client(api_key, base_url):
+    key = (api_key, base_url)
+    if key not in _CLIENT_CACHE:
+        client_kwargs = {"api_key": api_key, "base_url": base_url}
+        extra_headers = openrouter_headers(base_url)
+        if extra_headers:
+            client_kwargs["default_headers"] = extra_headers
+        _CLIENT_CACHE[key] = OpenAI(**client_kwargs)
+    return _CLIENT_CACHE[key]
 # ------------
 # base url
 # ------------
@@ -114,11 +140,7 @@ def ask_gpt(prompt, resp_type=None, valid_def=None, log_title="default"):
 
     model = load_key("api.model")
     base_url = normalize_base_url(load_key("api.base_url"))
-    client_kwargs = {"api_key": api_key, "base_url": base_url}
-    extra_headers = openrouter_headers(base_url)
-    if extra_headers:
-        client_kwargs["default_headers"] = extra_headers
-    client = OpenAI(**client_kwargs)
+    client = _get_client(api_key, base_url)
     response_format = {"type": "json_object"} if resp_type == "json" and load_key("api.llm_support_json") else None
 
     messages = [{"role": "user", "content": prompt}]

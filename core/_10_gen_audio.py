@@ -84,7 +84,8 @@ def process_row(row: pd.Series, tasks_df: pd.DataFrame) -> Tuple[int, float]:
     real_dur = 0
     for line_index, line in enumerate(lines):
         temp_file = TEMP_FILE_TEMPLATE.format(f"{number}_{line_index}")
-        tts_main(line, temp_file, number, tasks_df)
+        if not (os.path.exists(temp_file) and os.path.getsize(temp_file) > 100):
+            tts_main(line, temp_file, number, tasks_df)
         real_dur += get_audio_duration(temp_file)
     return number, real_dur
 

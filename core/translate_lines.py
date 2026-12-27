@@ -59,7 +59,7 @@ def translate_lines(lines, previous_content_prompt, after_cotent_prompt, things_
         table = Table(title="Translation Results", show_header=False, box=box.ROUNDED)
         table.add_column("Translations", style="bold")
         for i, key in enumerate(faith_result):
-            table.add_row(f"[cyan]Origin:  {faith_result[key]['origin']}[/cyan]")
+            table.add_row(f"[cyan]Origin:  {faith_result[key].get('origin', '')}[/cyan]")
             table.add_row(f"[magenta]Direct:  {faith_result[key]['direct']}[/magenta]")
             if i < len(faith_result) - 1:
                 table.add_row("[yellow]" + "-" * 50 + "[/yellow]")
